@@ -2,6 +2,7 @@ use std::time::Duration;
 
 pub const VOICE_INDEX_PATH: &str = "snd_voi/files.json";
 pub const VOICE_DIR: &str = "snd_voi";
+pub const STORY_DATA_DIR: &str = "localized_data/assets";
 pub const DATA_DB_PATH: &str = "data.db";
 pub const BIRTHDAY_COMMAND_NAME: &str = "birthday";
 pub const STILL_BIRTHDAY_MONTH: u32 = 5;

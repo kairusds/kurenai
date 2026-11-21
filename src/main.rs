@@ -47,6 +47,8 @@ use chrono_tz::Asia::Tokyo;
 
 mod consts;
 use consts::*;
+mod dialogue_engine;
+use dialogue_engine::DialogueEngine;
 
 static PULL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -185,51 +187,14 @@ fn special_day_announcement() -> Option<((u32, u32), SpecialDay)> {
 	})
 }
 
-pub struct StoryLines {
-	pub lines: RwLock<Vec<String>>
-}
+struct DialogueEngineKey;
 
-struct StoryLinesKey;
-
-impl TypeMapKey for StoryLinesKey {
-	type Value = Arc<StoryLines>;
-}
-
-impl StoryLines {
-	pub fn load(&self, path: &str) {
-		if let Ok(file) = File::open(path) {
-			let reader = BufReader::new(file);
-			let mut new_lines = Vec::new();
-
-			for line in reader.lines().map_while(Result::ok) {
-				let trimmed = line.trim();
-				if !trimmed.is_empty() {
-					new_lines.push(trimmed.to_string());
-				}
-			}
-
-			new_lines.shrink_to_fit();
-
-			let mut write_lock = self.lines.write().unwrap();
-			*write_lock = new_lines;
-			println!("Story lines loaded. Total length: {}", write_lock.len());
-		} else {
-			eprintln!("Failed to open {} - make sure it exists!", path);
-		}
-	}
-
-	pub fn get_random(&self) -> Option<String> {
-		let lock = self.lines.read().unwrap();
-		if lock.is_empty() {
-			return None;
-		}
-		let index: usize = rng_range(0..lock.len());
-		Some(lock[index].clone())
-	}
+impl TypeMapKey for DialogueEngineKey {
+	type Value = Arc<DialogueEngine>;
 }
 
 pub struct UserSillyReplyState {
-	pub queue: VecDeque<Message>,
+	pub queue: VecDeque<(Message, bool)>,
 	pub current_delay: Duration,
 	pub next_allowed_time: Instant,
 }
@@ -691,14 +656,19 @@ async fn start_story_worker(ctx: Context, state: Arc<SillyReplyQueue>) {
 			}
 		}
 
-		if let Some(msg) = msg_to_send {
+		if let Some((msg, is_supporter)) = msg_to_send {
 			let data = ctx.data.read().await;
-			let stories = data.get::<StoryLinesKey>().cloned().expect("StoryLines missing");
+			let engine = data.get::<DialogueEngineKey>().cloned().expect("DialogueEngine missing");
 			drop(data);
 
-			if let Some(random_quote) = stories.get_random() {
-				let final_quote = random_quote.replace("<chrname>", &msg.author.name);
-				let _ = msg.reply_ping(&ctx.http, final_quote).await;
+			let reply = engine.generate_reply_for_user(
+				msg.author.id.get(),
+				&msg.content,
+				&msg.author.name,
+				is_supporter,
+			);
+			if !reply.is_empty() {
+				let _ = msg.reply_ping(&ctx.http, reply).await;
 			}
 		}
 	}
@@ -2129,7 +2099,7 @@ fn compute_bond_chance(is_help_channel: bool, days_in_server: i64, bond_level: u
 		2 => 0.75,
 		_ => 0.5,
 	};
-	((0.001 + weeks * 0.001) * scale).clamp(0.001, 0.05)
+	((0.0005 + weeks * 0.0001) * scale).clamp(0.0005, 0.003)
 }
 
 async fn send_voice_line_reply(ctx: &Context, msg: &Message, vl: &VoiceLine) {
@@ -2167,8 +2137,10 @@ async fn maybe_send_random_reply(ctx: &Context, config: &BotConfig, msg: &Messag
 	let jst_hour = Utc::now().with_timezone(&Tokyo).hour();
 
 	let emoji_hit = !config.silly_emojis.is_empty() && should_show(rate);
+	let general_voice_rate = if is_help_channel { 0.00001 } else { 0.0004 }; // 0.001% help, 0.04% elsewhere
 	let general_voice = pick_random_general_or_time_voice(&voice_index, jst_hour);
-	let general_voice_hit = general_voice.is_some() && should_show(rate);
+	let general_voice_hit = general_voice.is_some() && should_show(general_voice_rate);
+
 
 	let bond_voice = pick_random_bond_voice(&voice_index);
 	let bond_voice_hit = if let Some(vl) = bond_voice {
@@ -2393,7 +2365,7 @@ async fn handle_birthday_command(ctx: &Context, command: CommandInteraction) {
 		.await;
 }
 
-async fn enqueue_story_reply(ctx: &Context, msg: &Message) {
+async fn enqueue_story_reply(ctx: &Context, msg: &Message, is_supporter: bool) {
 	let queue_state = {
 		let data = ctx.data.read().await;
 		data.get::<SillyReplyQueueKey>().cloned().expect("SillyReplyQueue missing")
@@ -2421,7 +2393,7 @@ async fn enqueue_story_reply(ctx: &Context, msg: &Message) {
 
 	// hard-capped at 10,000 to prevent malicious out-of-memory attacks
 	if state.queue.len() < 10_000 {
-		state.queue.push_back(msg.clone());
+		state.queue.push_back((msg.clone(), is_supporter));
 	}
 }
 
@@ -3027,6 +2999,10 @@ impl EventHandler for Handler {
 			let guild_id = GuildId::new(config.target_guild_id);
 			let member_res = guild_id.member(&ctx.http, msg.author.id).await;
 			if member_res.is_ok() || config.owner_ids.contains(&msg.author.id.get()) {
+				let is_supporter = config.owner_ids.contains(&msg.author.id.get())
+					|| member_res
+						.as_ref()
+						.is_ok_and(|m| m.roles.contains(&RoleId::new(config.supporter_role_id)));
 				let days_in_server = member_res
 					.ok()
 					.and_then(|m| m.joined_at)
@@ -3034,7 +3010,7 @@ impl EventHandler for Handler {
 						(Timestamp::now().unix_timestamp() - joined.unix_timestamp()).max(0) / 86_400
 					});
 				maybe_send_random_reply(&ctx, &config, &msg, days_in_server).await;
-				enqueue_story_reply(&ctx, &msg).await;
+				enqueue_story_reply(&ctx, &msg, is_supporter).await;
 			}
 			return;
 		}
@@ -3106,7 +3082,12 @@ impl EventHandler for Handler {
 		maybe_send_random_reply(&ctx, &config, &msg, days_in_server).await;
 
 		if msg.channel_id.get() == config.silly_channel_id {
-			enqueue_story_reply(&ctx, &msg).await;
+			let is_supporter = config.owner_ids.contains(&msg.author.id.get())
+				|| msg
+					.member
+					.as_ref()
+					.is_some_and(|m| m.roles.contains(&RoleId::new(config.supporter_role_id)));
+			enqueue_story_reply(&ctx, &msg, is_supporter).await;
 		}
 
 		if let Some((today, occasion)) = special_day_announcement() {
@@ -3386,10 +3367,7 @@ async fn main() {
 	});
 	protect.load("phishing.txt");
 
-	let story_lines = Arc::new(StoryLines {
-		lines: RwLock::new(Vec::new())
-	});
-	story_lines.load("chara_story_lines.txt");
+	let dialogue_engine = Arc::new(DialogueEngine::from_story_dir(Path::new(STORY_DATA_DIR)));
 
 	let story_queue = Arc::new(SillyReplyQueue {
 		users: Mutex::new(HashMap::new())
@@ -3459,7 +3437,7 @@ async fn main() {
 		data.insert::<PhishingKey>(protect);
 		data.insert::<StickyKey>(sticky_state);
 		data.insert::<AnnounceKey>(announce_state);
-		data.insert::<StoryLinesKey>(story_lines);
+		data.insert::<DialogueEngineKey>(dialogue_engine);
 		data.insert::<SillyReplyQueueKey>(story_queue);
 		data.insert::<SafeWordsKey>(safe_words);
 		data.insert::<BanTrackerKey>(ban_tracker);
