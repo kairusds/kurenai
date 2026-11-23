@@ -3,7 +3,7 @@ use std::{
 	collections::{BinaryHeap, HashMap, HashSet, VecDeque},
 	fs,
 	path::{Path, PathBuf},
-	sync::{Mutex, OnceLock},
+	sync::OnceLock,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 };
 use aho_corasick::AhoCorasick;
@@ -13,6 +13,7 @@ use rand::{
 	RngExt, SeedableRng, TryRng,
 	rngs::{ChaCha20Rng, SysRng}
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 const BEAST_TRIGGER_PROB: f64 = 0.98;
@@ -2001,7 +2002,7 @@ impl DialogueEngine {
 
 	pub fn generate_reply_for_user(&self, user_id: u64, message: &str, user_name: &str, is_supporter: bool) -> String {
 		let now = Instant::now();
-		let mut runtime = self.runtime.lock().unwrap();
+		let mut runtime = self.runtime.lock();
 		runtime.prune_if_needed(now);
 
 		let EngineRuntime { rng, users } = &mut *runtime;

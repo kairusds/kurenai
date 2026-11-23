@@ -27,7 +27,7 @@ use std::{
 	path::Path,
 	fs::{self, File},
 	io::{BufRead, BufReader, Cursor},
-	sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
+	sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}},
 	process::Command,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 };
@@ -44,6 +44,7 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use chrono_tz::Asia::Tokyo;
+use parking_lot::{Mutex, RwLock};
 
 mod consts;
 use consts::*;
@@ -239,7 +240,7 @@ impl PhishingProtect {
 
 			new_set.shrink_to_fit();
 
-			let mut write_lock = self.set.write().unwrap();
+			let mut write_lock = self.set.write();
 			*write_lock = new_set;
 			println!("Phishing list updated. Total length: {}", write_lock.len());
 		}
@@ -320,13 +321,13 @@ fn find_voice_line(path: &str) -> Option<&'static VoiceLine> {
 	VOICE_LINES.iter().find(|vl| vl.path == path)
 }
 
-pub struct BirthdayDb {
+pub struct Database {
 	conn: Mutex<Connection>,
 }
 
-struct BirthdayDbKey;
-impl TypeMapKey for BirthdayDbKey {
-	type Value = Arc<BirthdayDb>;
+struct DatabaseKey;
+impl TypeMapKey for DatabaseKey {
+	type Value = Arc<Database>;
 }
 
 #[derive(Deserialize)]
@@ -545,7 +546,7 @@ impl Default for WeatherState {
 	}
 }
 
-impl BirthdayDb {
+impl Database {
 	pub fn open(path: &str) -> Self {
 		let conn = Connection::open(path).unwrap_or_else(|e| panic!("Failed to open {}: {}", path, e));
 		conn.execute(
@@ -558,6 +559,14 @@ impl BirthdayDb {
 			[],
 		)
 		.unwrap_or_else(|e| panic!("Failed to initialize birthdays table in {}: {}", path, e));
+		conn.execute(
+			"CREATE TABLE IF NOT EXISTS special_day_announcements (
+				date TEXT PRIMARY KEY,
+				announced INTEGER NOT NULL DEFAULT 1
+			)",
+			[],
+		)
+		.unwrap_or_else(|e| panic!("Failed to initialize special_day_announcements table in {}: {}", path, e));
 		Self { conn: Mutex::new(conn) }
 	}
 
@@ -566,7 +575,7 @@ impl BirthdayDb {
 		let now_jst_year = now.with_timezone(&Tokyo).year();
 		let now_ts = now.timestamp();
 
-		let conn = self.conn.lock().unwrap();
+		let conn = self.conn.lock();
 		let last_updated: Option<i64> = conn
 			.query_row(
 				"SELECT updated_at FROM birthdays WHERE user_id = ?1",
@@ -599,7 +608,7 @@ impl BirthdayDb {
 	}
 
 	pub fn get_users_for_date(&self, month: u32, day: u32) -> Vec<u64> {
-		let conn = self.conn.lock().unwrap();
+		let conn = self.conn.lock();
 		let Ok(mut stmt) = conn.prepare("SELECT user_id FROM birthdays WHERE month = ?1 AND day = ?2") else {
 			return Vec::new();
 		};
@@ -613,7 +622,7 @@ impl BirthdayDb {
 
 
 	pub fn get_all_user_ids(&self) -> Vec<u64> {
-		let conn = self.conn.lock().unwrap();
+		let conn = self.conn.lock();
 		let Ok(mut stmt) = conn.prepare("SELECT user_id FROM birthdays") else {
 			return Vec::new();
 		};
@@ -623,6 +632,32 @@ impl BirthdayDb {
 		rows.filter_map(Result::ok)
 			.filter_map(|id| u64::try_from(id).ok())
 			.collect()
+	}
+
+	pub fn mark_special_day_announced(&self, jst_date: &str) -> bool {
+		let conn = self.conn.lock();
+		let already: Option<i64> = conn
+			.query_row(
+				"SELECT announced FROM special_day_announcements WHERE date = ?1",
+				params![jst_date],
+				|row| row.get(0),
+			)
+			.optional()
+			.unwrap_or(None);
+
+		if already.is_some_and(|v| v != 0) {
+			return true;
+		}
+
+		if let Err(e) = conn.execute(
+			"INSERT INTO special_day_announcements (date, announced)
+			 VALUES (?1, 1)
+			 ON CONFLICT(date) DO UPDATE SET announced = 1",
+			params![jst_date],
+		) {
+			eprintln!("Failed to save special day announcement state: {}", e);
+		}
+		false
 	}
 }
 
@@ -644,7 +679,7 @@ async fn start_story_worker(ctx: Context, state: Arc<SillyReplyQueue>) {
 		let mut msg_to_send = None;
 
 		{
-			let mut users = state.users.lock().unwrap();
+			let mut users = state.users.lock();
 			let now = Instant::now();
 
 			for user_state in users.values_mut() {
@@ -716,7 +751,7 @@ async fn start_sticky_worker(ctx: Context, state: Arc<StickyState>) {
 			let mut should_post = false;
 
 			{
-				let mut id_lock = state.last_sticky_id.lock().unwrap();
+				let mut id_lock = state.last_sticky_id.lock();
 				if duration_since_last_msg >= 120 && id_lock.is_none_or(|id| id != last_msg.id) {
 					should_delete_id = id_lock.take();
 					should_post = true;
@@ -729,7 +764,7 @@ async fn start_sticky_worker(ctx: Context, state: Arc<StickyState>) {
 
 			if should_post {
 				if let Ok(new_msg) = channel_id.say(&ctx.http, STICKY_MESSAGE).await {
-					let mut id_lock = state.last_sticky_id.lock().unwrap();
+					let mut id_lock = state.last_sticky_id.lock();
 					*id_lock = Some(new_msg.id);
 				}
 			}
@@ -762,7 +797,7 @@ impl SafeWordsList {
 
 			new_words.shrink_to_fit();
 
-			let mut write_lock = self.words.write().unwrap();
+			let mut write_lock = self.words.write();
 			*write_lock = new_words;
 			println!("Safe words loaded. Total length: {}", write_lock.len());
 		} else {
@@ -771,7 +806,7 @@ impl SafeWordsList {
 	}
 
 	pub fn get_random(&self) -> Option<String> {
-		let lock = self.words.read().unwrap();
+		let lock = self.words.read();
 		if lock.is_empty() {
 			return None;
 		}
@@ -996,7 +1031,7 @@ async fn handle_trap_message(ctx: &Context, msg: &Message) {
 				let data = ctx.data.read().await;
 				data.get::<BanTrackerKey>().cloned().expect("BanTracker missing")
 			};
-			let mut pending = tracker.pending.lock().unwrap();
+			let mut pending = tracker.pending.lock();
 			if pending.contains(&msg.author.id.get()) {
 				true
 			} else {
@@ -1058,7 +1093,7 @@ async fn handle_trap_message(ctx: &Context, msg: &Message) {
 async fn remove_pending(ctx: &Context, user_id: UserId) {
 	let data = ctx.data.read().await;
 	let tracker = data.get::<BanTrackerKey>().expect("BanTracker missing");
-	let mut pending = tracker.pending.lock().unwrap();
+	let mut pending = tracker.pending.lock();
 	pending.remove(&user_id.get());
 }
 
@@ -1791,7 +1826,7 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 	let now_utc = Utc::now();
 
 	let cached_entry = {
-		let cache = weather_state.cache.lock().unwrap();
+		let cache = weather_state.cache.lock();
 		cache.get(&cache_key).cloned()
 	};
 
@@ -1818,7 +1853,7 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 
 		let now_inst = Instant::now();
 		let user_wait = {
-			let mut users = weather_state.user_last_request.lock().unwrap();
+			let mut users = weather_state.user_last_request.lock();
 			if users.len() > WEATHER_USER_MAX_ENTRIES {
 				let max_cd = Duration::from_secs(WEATHER_USER_COOLDOWN_SECS);
 				users.retain(|_, ts| now_inst.saturating_duration_since(*ts) < max_cd);
@@ -1838,7 +1873,7 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 		};
 
 		let global_limited = if user_wait.is_none() {
-			let mut global = weather_state.global_requests.lock().unwrap();
+			let mut global = weather_state.global_requests.lock();
 			let window = Duration::from_secs(WEATHER_GLOBAL_WINDOW_SECS);
 			while let Some(&front) = global.front() {
 				if now_inst.saturating_duration_since(front) >= window {
@@ -1861,12 +1896,12 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 			rate_limit_note = Some(format!(
 				"Personal cooldown active ({wait_secs}s left), showing last cached forecast."
 			));
-			weather_state.last_forecast.lock().unwrap().clone()
+			weather_state.last_forecast.lock().clone()
 		} else if global_limited {
 			rate_limit_note = Some(
 				"Global weather limit reached (30/min), showing last cached forecast.".to_string(),
 			);
-			weather_state.last_forecast.lock().unwrap().clone()
+			weather_state.last_forecast.lock().clone()
 		} else {
 			let mut url = format!(
 				"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat_str}&lon={lon_str}"
@@ -1893,8 +1928,8 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 							.map(|dt| dt.with_timezone(&Utc))
 							.unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(30));
 						prev.expires_at = new_expires;
-						weather_state.cache.lock().unwrap().insert(cache_key.clone(), prev.clone());
-						*weather_state.last_forecast.lock().unwrap() = Some(prev.clone());
+						weather_state.cache.lock().insert(cache_key.clone(), prev.clone());
+						*weather_state.last_forecast.lock() = Some(prev.clone());
 						Some(prev)
 					} else {
 						None
@@ -1929,7 +1964,7 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 									last_modified,
 								};
 								{
-									let mut cache = weather_state.cache.lock().unwrap();
+									let mut cache = weather_state.cache.lock();
 									cache.retain(|_, v| now_utc < v.expires_at);
 									if cache.len() >= WEATHER_CACHE_MAX_ENTRIES {
 										if let Some(oldest_key) = cache
@@ -1942,7 +1977,7 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 									}
 									cache.insert(cache_key, entry.clone());
 								}
-								*weather_state.last_forecast.lock().unwrap() = Some(entry.clone());
+								*weather_state.last_forecast.lock() = Some(entry.clone());
 								Some(entry)
 							}
 							Err(e) => {
@@ -2297,12 +2332,12 @@ async fn start_birthday_worker(ctx: Context) {
 		}
 		last_checked_date = Some(today);
 
-		let (config, voice_index, birthday_db) = {
+		let (config, voice_index, database) = {
 			let data = ctx.data.read().await;
 			(
 				data.get::<ConfigKey>().cloned().expect("ConfigKey missing"),
 				data.get::<VoiceIndexKey>().cloned().expect("VoiceIndexKey missing"),
-				data.get::<BirthdayDbKey>().cloned().expect("BirthdayDbKey missing"),
+				data.get::<DatabaseKey>().cloned().expect("DatabaseKey missing"),
 			)
 		};
 
@@ -2317,7 +2352,7 @@ async fn start_birthday_worker(ctx: Context) {
 				.collect();
 
 			if !still_lines.is_empty() {
-				let opted_in_users = birthday_db.get_all_user_ids();
+				let opted_in_users = database.get_all_user_ids();
 				for uid in opted_in_users {
 					let user_id = UserId::new(uid);
 					if let Ok(member) = guild_id.member(&ctx.http, user_id).await {
@@ -2337,7 +2372,7 @@ async fn start_birthday_worker(ctx: Context) {
 			.collect();
 
 		if !trainer_lines.is_empty() {
-			let matching_users = birthday_db.get_users_for_date(now.month(), now.day());
+			let matching_users = database.get_users_for_date(now.month(), now.day());
 
 			for uid in matching_users {
 				let user_id = UserId::new(uid);
@@ -2380,7 +2415,7 @@ async fn handle_birthday_command(ctx: &Context, command: CommandInteraction) {
 		(Some(m), Some(d)) if is_valid_month_day(m, d) => {
 			let db = {
 				let data = ctx.data.read().await;
-				data.get::<BirthdayDbKey>().cloned().expect("BirthdayDbKey missing")
+				data.get::<DatabaseKey>().cloned().expect("DatabaseKey missing")
 			};
 			match db.try_set_once_per_year(command.user.id.get(), m, d) {
 				Ok(()) => format!("Saved your birthday as {m:02}-{d:02} (JST)."),
@@ -2404,7 +2439,7 @@ async fn enqueue_story_reply(ctx: &Context, msg: &Message, is_supporter: bool) {
 		data.get::<SillyReplyQueueKey>().cloned().expect("SillyReplyQueue missing")
 	};
 
-	let mut users = queue_state.users.lock().unwrap();
+	let mut users = queue_state.users.lock();
 	let state = users.entry(msg.author.id.get()).or_insert_with(|| UserSillyReplyState {
 		queue: VecDeque::new(),
 		current_delay: Duration::from_secs(2),
@@ -2713,7 +2748,7 @@ async fn handle_say_component(ctx: &Context, component: ComponentInteraction) {
 			let at_cap = {
 				let data = ctx.data.read().await;
 				let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-				let drafts = builder.drafts.lock().unwrap();
+				let drafts = builder.drafts.lock();
 				drafts
 					.get(&component.user.id.get())
 					.is_some_and(|draft| draft.fields.len() >= EMBED_FIELD_COUNT_LIMIT)
@@ -2732,7 +2767,7 @@ async fn handle_say_component(ctx: &Context, component: ComponentInteraction) {
 			let response = {
 				let data = ctx.data.read().await;
 				let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-				let drafts = builder.drafts.lock().unwrap();
+				let drafts = builder.drafts.lock();
 
 				match drafts.get(&component.user.id.get()) {
 					Some(draft) => {
@@ -2759,7 +2794,7 @@ async fn handle_say_component(ctx: &Context, component: ComponentInteraction) {
 			let (response, draft) = {
 				let data = ctx.data.read().await;
 				let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-				let mut drafts = builder.drafts.lock().unwrap();
+				let mut drafts = builder.drafts.lock();
 
 				match drafts.remove(&component.user.id.get()) {
 					None => (
@@ -2823,7 +2858,7 @@ async fn handle_say_component(ctx: &Context, component: ComponentInteraction) {
 			let response = {
 				let data = ctx.data.read().await;
 				let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-				let mut drafts = builder.drafts.lock().unwrap();
+				let mut drafts = builder.drafts.lock();
 
 				if drafts.remove(&component.user.id.get()).is_some() {
 					say_notice("Cancelled.")
@@ -2906,7 +2941,7 @@ async fn handle_say_modal(ctx: &Context, modal: ModalInteraction) {
 		let response = {
 			let data = ctx.data.read().await;
 			let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-			let mut drafts = builder.drafts.lock().unwrap();
+			let mut drafts = builder.drafts.lock();
 
 			if modal.data.custom_id.starts_with(SAY_EMBED_PREFIX) {
 				let channel_num = modal
@@ -2943,7 +2978,7 @@ async fn handle_say_modal(ctx: &Context, modal: ModalInteraction) {
 	let response = {
 		let data = ctx.data.read().await;
 		let builder = data.get::<SayBuilderKey>().expect("SayBuilderKey missing");
-		let mut drafts = builder.drafts.lock().unwrap();
+		let mut drafts = builder.drafts.lock();
 
 		match drafts.get_mut(&uid) {
 			None => say_notice("This builder session has expired. Run /say again."),
@@ -3067,7 +3102,7 @@ impl EventHandler for Handler {
 		}
 
 		let is_phishing = {
-			let bad_links = protect.set.read().unwrap();
+			let bad_links = protect.set.read();
 			msg.content.split_whitespace().any(|word| {
 				bad_links.contains(&word.to_lowercase())
 			})
@@ -3088,8 +3123,8 @@ impl EventHandler for Handler {
 		if msg.channel_id.get() == config.help_channel_id {
 			let mut should_delete_id = None;
 			{
-				let mut last_author = sticky.last_author_id.lock().unwrap();
-				let mut id_lock = sticky.last_sticky_id.lock().unwrap();
+				let mut last_author = sticky.last_author_id.lock();
+				let mut id_lock = sticky.last_sticky_id.lock();
 
 				if let Some(previous_author_id) = *last_author {
 					if previous_author_id != msg.author.id {
@@ -3124,18 +3159,23 @@ impl EventHandler for Handler {
 		}
 
 		if let Some((today, occasion)) = special_day_announcement() {
+			let (state, database) = {
+				let data = ctx.data.read().await;
+				(
+					data.get::<AnnounceKey>().cloned().expect("AnnounceState missing"),
+					data.get::<DatabaseKey>().cloned().expect("DatabaseKey missing"),
+				)
+			};
 			let already_announced = {
-				let state = {
-					let data = ctx.data.read().await;
-					data.get::<AnnounceKey>().cloned().expect("AnnounceState missing")
-				};
-				let mut last = state.last_announced.lock().unwrap();
+				let mut last = state.last_announced.lock();
 
 				if *last == Some(today) {
 					true
 				} else {
 					*last = Some(today);
-					false
+					let now_jst = Utc::now().with_timezone(&Tokyo);
+					let date_key = format!("{:04}-{:02}-{:02}", now_jst.year(), now_jst.month(), now_jst.day());
+					database.mark_special_day_announced(&date_key)
 				}
 			};
 
@@ -3442,7 +3482,7 @@ async fn main() {
 	});
 
 	let voice_index = Arc::new(VoiceIndex::load(VOICE_INDEX_PATH, VOICE_DIR));
-	let birthday_db = Arc::new(BirthdayDb::open(DATA_DB_PATH));
+	let database = Arc::new(Database::open(DATA_DB_PATH));
 	let country_store = Arc::new(CountryStore::load(COUNTRIES_JSON_PATH));
 	let weather_state = Arc::new(WeatherState::new());
 
@@ -3480,7 +3520,7 @@ async fn main() {
 		data.insert::<CdnClientKey>(cdn_client);
 		data.insert::<SayBuilderKey>(say_builder);
 		data.insert::<VoiceIndexKey>(voice_index);
-		data.insert::<BirthdayDbKey>(birthday_db);
+		data.insert::<DatabaseKey>(database);
 		data.insert::<CountryStoreKey>(country_store);
 		data.insert::<WeatherStateKey>(weather_state);
 	}
