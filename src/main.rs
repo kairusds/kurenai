@@ -27,7 +27,7 @@ use std::{
 	path::Path,
 	fs::{self, File},
 	io::{BufRead, BufReader, Cursor},
-	sync::{Arc, Mutex, RwLock, atomic::{AtomicU64, Ordering}},
+	sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
 	process::Command,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH}
 };
@@ -50,7 +50,11 @@ use consts::*;
 mod dialogue_engine;
 use dialogue_engine::DialogueEngine;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 static PULL_COUNTER: AtomicU64 = AtomicU64::new(0);
+static WORKERS_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn parse_env<T>(key: &str) -> T where
 	T: std::str::FromStr,
@@ -507,6 +511,9 @@ struct CachedForecast {
 	last_modified: Option<String>,
 }
 
+const WEATHER_CACHE_MAX_ENTRIES: usize = 256;
+const WEATHER_USER_MAX_ENTRIES: usize = 2048;
+
 type WeatherCacheKey = (String, String, Option<i32>);
 
 pub struct WeatherState {
@@ -653,6 +660,13 @@ async fn start_story_worker(ctx: Context, state: Arc<SillyReplyQueue>) {
 					user_state.next_allowed_time = now + user_state.current_delay;
 					break; // only process one message across all users per global tick to prevent API rate limits
 				}
+			}
+
+			if users.len() > 64 {
+				users.retain(|_, u| {
+					!u.queue.is_empty()
+						|| now.saturating_duration_since(u.next_allowed_time) < Duration::from_secs(60)
+				});
 			}
 		}
 
@@ -1805,6 +1819,10 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 		let now_inst = Instant::now();
 		let user_wait = {
 			let mut users = weather_state.user_last_request.lock().unwrap();
+			if users.len() > WEATHER_USER_MAX_ENTRIES {
+				let max_cd = Duration::from_secs(WEATHER_USER_COOLDOWN_SECS);
+				users.retain(|_, ts| now_inst.saturating_duration_since(*ts) < max_cd);
+			}
 			if let Some(&last_ts) = users.get(&command.user.id.get()) {
 				let elapsed = now_inst.saturating_duration_since(last_ts);
 				if elapsed < user_cooldown {
@@ -1898,7 +1916,9 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 
 					match resp.bytes().await {
 						Ok(bytes) => match serde_json::from_slice::<MetForecastResponse>(&bytes) {
-							Ok(forecast) => {
+							Ok(mut forecast) => {
+								forecast.properties.timeseries.truncate(1);
+								forecast.properties.timeseries.shrink_to_fit();
 								let entry = CachedForecast {
 									location_label: location_label.clone(),
 									lat_str,
@@ -1908,7 +1928,20 @@ async fn handle_weather_command(ctx: &Context, command: CommandInteraction) {
 									expires_at,
 									last_modified,
 								};
-								weather_state.cache.lock().unwrap().insert(cache_key, entry.clone());
+								{
+									let mut cache = weather_state.cache.lock().unwrap();
+									cache.retain(|_, v| now_utc < v.expires_at);
+									if cache.len() >= WEATHER_CACHE_MAX_ENTRIES {
+										if let Some(oldest_key) = cache
+											.iter()
+											.min_by_key(|(_, v)| v.expires_at)
+											.map(|(k, _)| k.clone())
+										{
+											cache.remove(&oldest_key);
+										}
+									}
+									cache.insert(cache_key, entry.clone());
+								}
 								*weather_state.last_forecast.lock().unwrap() = Some(entry.clone());
 								Some(entry)
 							}
@@ -3180,26 +3213,29 @@ impl EventHandler for Handler {
 
 	async fn ready(&self, ctx: Context, ready: Ready) {
 		println!("{} is connected!", ready.user.name);
-		let data = ctx.data.read().await;
-		let sticky_state = data.get::<StickyKey>().cloned().expect("StickyKey missing");
-		let story_queue = data.get::<SillyReplyQueueKey>().cloned().expect("SillyReplyQueue missing");
+		if !WORKERS_STARTED.swap(true, Ordering::AcqRel) {
+			let data = ctx.data.read().await;
+			let sticky_state = data.get::<StickyKey>().cloned().expect("StickyKey missing");
+			let story_queue = data.get::<SillyReplyQueueKey>().cloned().expect("SillyReplyQueue missing");
+			drop(data);
 
-		if sticky_state.enabled {
-			let ctx_clone = ctx.clone();
+			if sticky_state.enabled {
+				let ctx_clone = ctx.clone();
+				tokio::spawn(async move {
+					start_sticky_worker(ctx_clone, sticky_state).await;
+				});
+			}
+
+			let ctx_clone2 = ctx.clone();
 			tokio::spawn(async move {
-				start_sticky_worker(ctx_clone, sticky_state).await;
+				start_story_worker(ctx_clone2, story_queue).await;
+			});
+
+			let ctx_clone3 = ctx.clone();
+			tokio::spawn(async move {
+				start_birthday_worker(ctx_clone3).await;
 			});
 		}
-
-		let ctx_clone2 = ctx.clone();
-		tokio::spawn(async move {
-			start_story_worker(ctx_clone2, story_queue).await;
-		});
-
-		let ctx_clone3 = ctx.clone();
-		tokio::spawn(async move {
-			start_birthday_worker(ctx_clone3).await;
-		});
 
 		let say_command = CreateCommand::new(SAY_COMMAND_NAME)
 			.description("Make the bot say something (owners only)")
