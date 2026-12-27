@@ -17,6 +17,7 @@ use serenity::{
 		channel::*,
 		gateway::Ready,
 		id::*,
+		permissions::Permissions,
 		Timestamp,
 		user::PremiumType
 	},
@@ -85,6 +86,7 @@ pub struct BotConfig {
 	pub bots_channel_id: u64,
 	#[allow(dead_code)]
 	pub supporter_role_id: u64,
+	pub moderator_role_id: u64,
 	pub server_ping_role_id: u64,
 	pub gacha_ignore_user_id: u64,
 	pub appeal_url: String,
@@ -1529,6 +1531,137 @@ async fn is_supporter(ctx: &Context, config: &BotConfig, user_id: UserId) -> boo
 		Ok(member) => member.roles.contains(&role_id),
 		Err(_) => false,
 	}
+}
+
+async fn is_moderator(ctx: &Context, config: &BotConfig, command: &CommandInteraction) -> bool {
+	if config.owner_ids.contains(&command.user.id.get()) {
+		return true;
+	}
+
+	let role_id = RoleId::new(config.moderator_role_id);
+	if let Some(member) = &command.member {
+		return member.roles.contains(&role_id);
+	}
+
+	let guild_id = GuildId::new(config.target_guild_id);
+	match guild_id.member(&ctx.http, command.user.id).await {
+		Ok(member) => member.roles.contains(&role_id),
+		Err(_) => false,
+	}
+}
+
+async fn handle_channel_lock_command(ctx: &Context, command: CommandInteraction, lock: bool) {
+	let config = {
+		let data = ctx.data.read().await;
+		data.get::<ConfigKey>().cloned().expect("ConfigKey missing")
+	};
+
+	let Some(guild_id) = command.guild_id.filter(|id| id.get() == config.target_guild_id) else {
+		let msg = CreateInteractionResponseMessage::new()
+			.content("This command can only be used in the server.")
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	};
+
+	if !is_moderator(ctx, &config, &command).await {
+		let msg = CreateInteractionResponseMessage::new()
+			.content("You don't have permission to use this command.")
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	}
+
+	let mut target_channel_id: Option<ChannelId> = None;
+	for opt in command.data.options() {
+		if opt.name == "channel" {
+			if let ResolvedValue::Channel(partial) = opt.value {
+				target_channel_id = Some(partial.id);
+			}
+		}
+	}
+
+	let Some(target_channel_id) = target_channel_id else {
+		let msg = CreateInteractionResponseMessage::new()
+			.content("Please specify a valid channel.")
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	};
+
+	let guild_channel = match target_channel_id.to_channel(&ctx.http).await {
+		Ok(Channel::Guild(gc)) if gc.guild_id == guild_id => gc,
+		Ok(_) => {
+			let msg = CreateInteractionResponseMessage::new()
+				.content("That channel does not belong to this server.")
+				.ephemeral(true);
+			let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+			return;
+		}
+		Err(e) => {
+			eprintln!("Failed to fetch channel {target_channel_id}: {e}");
+			let msg = CreateInteractionResponseMessage::new()
+				.content("Failed to fetch that channel. Check that I have access to it.")
+				.ephemeral(true);
+			let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+			return;
+		}
+	};
+
+	let everyone_role = PermissionOverwriteType::Role(RoleId::new(guild_id.get()));
+	let existing = guild_channel
+		.permission_overwrites
+		.iter()
+		.find(|ow| ow.kind == everyone_role);
+	let had_overwrite = existing.is_some();
+	let (mut allow, mut deny) = existing
+		.map(|ow| (ow.allow, ow.deny))
+		.unwrap_or((Permissions::empty(), Permissions::empty()));
+
+	if lock {
+		allow.remove(Permissions::SEND_MESSAGES);
+		deny.insert(Permissions::SEND_MESSAGES);
+	} else {
+		deny.remove(Permissions::SEND_MESSAGES);
+	}
+
+	let update_res = if !lock && allow.is_empty() && deny.is_empty() {
+		if had_overwrite {
+			target_channel_id.delete_permission(&ctx.http, everyone_role).await
+		} else {
+			Ok(())
+		}
+	} else {
+		target_channel_id
+			.create_permission(
+				&ctx.http,
+				PermissionOverwrite {
+					allow,
+					deny,
+					kind: everyone_role,
+				},
+			)
+			.await
+	};
+
+	let reply_text = match update_res {
+		Ok(()) => {
+			if lock {
+				format!("Locked <#{}> for `@everyone`.", target_channel_id.get())
+			} else {
+				format!("Unlocked <#{}> for `@everyone`.", target_channel_id.get())
+			}
+		}
+		Err(e) => {
+			eprintln!("Failed to update permissions for channel {target_channel_id}: {e}");
+			"Failed to update channel permissions. Make sure I have Manage Channels and Manage Roles permissions.".to_string()
+		}
+	};
+
+	let msg = CreateInteractionResponseMessage::new()
+		.content(reply_text)
+		.ephemeral(true);
+	let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
 }
 
 fn wind_direction_arrow(deg: f64) -> &'static str {
@@ -3356,10 +3489,54 @@ impl EventHandler for Handler {
 
 		let _ = serenity::model::application::Command::set_global_commands(&ctx.http, vec![weather_command]).await;
 
+		let lock_command = CreateCommand::new(LOCK_COMMAND_NAME)
+			.description("Lock a channel so @everyone cannot send messages")
+			.kind(CommandType::ChatInput)
+			.add_option(
+				CreateCommandOption::new(
+					CommandOptionType::Channel,
+					"channel",
+					"Channel to lock",
+				)
+				.channel_types(vec![
+					ChannelType::Text,
+					ChannelType::News,
+					ChannelType::Voice,
+					ChannelType::Forum,
+				])
+				.required(true),
+			);
+
+		let unlock_command = CreateCommand::new(UNLOCK_COMMAND_NAME)
+			.description("Unlock a channel so @everyone can send messages again")
+			.kind(CommandType::ChatInput)
+			.add_option(
+				CreateCommandOption::new(
+					CommandOptionType::Channel,
+					"channel",
+					"Channel to unlock",
+				)
+				.channel_types(vec![
+					ChannelType::Text,
+					ChannelType::News,
+					ChannelType::Voice,
+					ChannelType::Forum,
+				])
+				.required(true),
+			);
+
 		for guild in &ready.guilds {
 			let _ = guild
 				.id
-				.set_commands(&ctx.http, vec![say_command.clone(), birthday_command.clone()])
+				.set_commands(
+					&ctx.http,
+					vec![
+						say_command.clone(),
+						birthday_command.clone(),
+						lock_command.clone(),
+						unlock_command.clone(),
+					],
+				)
 				.await;
 		}
 	}
@@ -3373,6 +3550,10 @@ impl EventHandler for Handler {
 					handle_birthday_command(&ctx, command).await;
 				} else if command.data.name == WEATHER_COMMAND_NAME {
 					handle_weather_command(&ctx, command).await;
+				} else if command.data.name == LOCK_COMMAND_NAME {
+					handle_channel_lock_command(&ctx, command, true).await;
+				} else if command.data.name == UNLOCK_COMMAND_NAME {
+					handle_channel_lock_command(&ctx, command, false).await;
 				}
 			}
 			Interaction::Autocomplete(autocomplete) => {
@@ -3429,6 +3610,7 @@ async fn main() {
 		announce_channel_id: parse_env("ANNOUNCE_CHANNEL_ID"),
 		bots_channel_id: parse_env("BOTS_CHANNEL_ID"),
 		supporter_role_id: parse_env("SUPPORTER_ROLE_ID"),
+		moderator_role_id: parse_env("MODERATOR_ROLE_ID"),
 		server_ping_role_id: parse_env("SERVER_PING_ROLE_ID"),
 		gacha_ignore_user_id: parse_env("GACHA_IGNORE_USER_ID"),
 		appeal_url: parse_env("APPEAL_URL"),

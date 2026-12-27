@@ -20,6 +20,8 @@ pub const WEATHER_SUPPORTER_COOLDOWN_SECS: u64 = 60;
 pub const MAX_FETCH_PAGES_PER_CHANNEL: usize = 10;
 
 pub const SAY_COMMAND_NAME: &str = "say";
+pub const LOCK_COMMAND_NAME: &str = "lock";
+pub const UNLOCK_COMMAND_NAME: &str = "unlock";
 pub const SAY_MODE_SELECT_ID: &str = "say_mode";
 pub const SAY_SIMPLE_PREFIX: &str = "say_simple:";
 pub const SAY_EMBED_PREFIX: &str = "say_embed:";
