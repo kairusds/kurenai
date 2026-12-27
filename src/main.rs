@@ -1617,6 +1617,10 @@ async fn handle_channel_lock_command(ctx: &Context, command: CommandInteraction,
 		}
 	};
 
+	let lock_perms = Permissions::SEND_MESSAGES
+        | Permissions::SEND_MESSAGES_IN_THREADS
+        | Permissions::CREATE_PUBLIC_THREADS
+	    | Permissions::CREATE_PRIVATE_THREADS;
 	let everyone_role = PermissionOverwriteType::Role(RoleId::new(guild_id.get()));
 	let existing = guild_channel
 		.permission_overwrites
@@ -1627,11 +1631,27 @@ async fn handle_channel_lock_command(ctx: &Context, command: CommandInteraction,
 		.map(|ow| (ow.allow, ow.deny))
 		.unwrap_or((Permissions::empty(), Permissions::empty()));
 
+	if lock && deny.contains(lock_perms) {
+		let msg = CreateInteractionResponseMessage::new()
+			.content(format!("<#{}> is already locked.", target_channel_id.get()))
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	}
+
+	if !lock && !deny.intersects(lock_perms) {
+		let msg = CreateInteractionResponseMessage::new()
+			.content(format!("<#{}> is already unlocked.", target_channel_id.get()))
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	}
+
 	if lock {
-		allow.remove(Permissions::SEND_MESSAGES);
-		deny.insert(Permissions::SEND_MESSAGES);
+		allow.remove(lock_perms);
+		deny.insert(lock_perms);
 	} else {
-		deny.remove(Permissions::SEND_MESSAGES);
+		deny.remove(lock_perms);
 	}
 
 	let update_res = if !lock && allow.is_empty() && deny.is_empty() {
@@ -1651,6 +1671,33 @@ async fn handle_channel_lock_command(ctx: &Context, command: CommandInteraction,
 				},
 			)
 			.await
+	};
+
+	let update_res = match update_res {
+		Ok(()) if lock => {
+			let mod_role = PermissionOverwriteType::Role(RoleId::new(config.moderator_role_id));
+			let (mut mod_allow, mut mod_deny) = guild_channel
+				.permission_overwrites
+				.iter()
+				.find(|ow| ow.kind == mod_role)
+				.map(|ow| (ow.allow, ow.deny))
+				.unwrap_or((Permissions::empty(), Permissions::empty()));
+
+			mod_deny.remove(lock_perms);
+			mod_allow.insert(lock_perms);
+
+			target_channel_id
+				.create_permission(
+					&ctx.http,
+					PermissionOverwrite {
+						allow: mod_allow,
+						deny: mod_deny,
+						kind: mod_role,
+					},
+				)
+				.await
+		}
+		other => other,
 	};
 
 	let reply_text = match update_res {
