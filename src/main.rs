@@ -92,6 +92,7 @@ pub struct BotConfig {
 	pub appeal_url: String,
 	pub sticky_enabled: bool,
 	pub owner_ids: HashSet<u64>,
+	pub lock_unlock_channel_whitelist: HashSet<u64>,
 	pub phishing_emojis: Vec<String>,
 	pub silly_emojis: Vec<String>,
 }
@@ -1588,6 +1589,14 @@ async fn handle_channel_lock_command(ctx: &Context, command: CommandInteraction,
 		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
 		return;
 	};
+
+	if !config.lock_unlock_channel_whitelist.contains(&target_channel_id.get()) {
+		let msg = CreateInteractionResponseMessage::new()
+			.content("That channel is not in the lock/unlock whitelist.")
+			.ephemeral(true);
+		let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(msg)).await;
+		return;
+	}
 
 	let guild_channel = match target_channel_id.to_channel(&ctx.http).await {
 		Ok(Channel::Guild(gc)) if gc.guild_id == guild_id => gc,
@@ -3616,6 +3625,7 @@ async fn main() {
 		appeal_url: parse_env("APPEAL_URL"),
 		sticky_enabled: parse_env("STICKY_ENABLED"),
 		owner_ids: parse_env_list::<u64>("OWNER_IDS").into_iter().collect(),
+		lock_unlock_channel_whitelist: parse_env_list::<u64>("LOCK_UNLOCK_CHANNEL_WHITELIST").into_iter().collect(),
 		phishing_emojis: parse_env_list("PHISHING_EMOJIS"),
 		silly_emojis: parse_env_list("SILLY_EMOJIS")
 	});
